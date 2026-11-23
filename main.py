@@ -690,8 +690,19 @@ class CCXTUsdcHedgeBot:
 
     # ============================ AUDIT ============================
 
-    async def audit_and_sync_all_orders(self, open_orders=None, positions=None, mode="runtime"):
+    async def audit_and_sync_all_orders(self, open_orders=None, positions=None,
+                                        mode="runtime", full_check_sides=None):
         full_check = (mode == "deploy")
+
+        # ⚡ FIX: ограничиваем full_check только указанными сторонами (если переданы).
+        # Это не даёт переоткрытию одной стороны принудительно переставлять
+        # существующие grid-ордера другой (пассивной) стороны.
+        if full_check_sides is not None:
+            full_check_long = full_check and ('LONG' in full_check_sides)
+            full_check_short = full_check and ('SHORT' in full_check_sides)
+        else:
+            full_check_long = full_check
+            full_check_short = full_check
 
         try:
             if open_orders is None:
@@ -773,7 +784,7 @@ class CCXTUsdcHedgeBot:
                     except Exception as e:
                         logger.error(f"❌ cancel TP_LONG: {e}")
 
-                if full_check and tp_long:
+                if full_check_long and tp_long:
                     expected_tp = self.round_price(l_entry * (1.0 + WINNER_TAKE_PROFIT_PCT / 100.0))
                     if price_mismatch(tp_long, expected_tp):
                         try:
@@ -808,7 +819,7 @@ class CCXTUsdcHedgeBot:
                     expected_qty = self.calculate_qty_for_usdc(
                         get_step_usdc_volume(next_step, 'LONG'), gprice_expected)
 
-                    if grids_long and full_check:
+                    if grids_long and full_check_long:
                         gid, gobj = list(grids_long.items())[0]
                         sz_bad = size_mismatch(gobj, expected_qty)
                         px_bad = price_mismatch(gobj, gprice_expected)
@@ -863,7 +874,7 @@ class CCXTUsdcHedgeBot:
                     except Exception as e:
                         logger.error(f"❌ cancel TP_SHORT: {e}")
 
-                if full_check and tp_short:
+                if full_check_short and tp_short:
                     expected_tp = self.round_price(s_entry * (1.0 - WINNER_TAKE_PROFIT_PCT / 100.0))
                     if price_mismatch(tp_short, expected_tp):
                         try:
@@ -898,7 +909,7 @@ class CCXTUsdcHedgeBot:
                     expected_qty = self.calculate_qty_for_usdc(
                         get_step_usdc_volume(next_step, 'SHORT'), gprice_expected)
 
-                    if grids_short and full_check:
+                    if grids_short and full_check_short:
                         gid, gobj = list(grids_short.items())[0]
                         sz_bad = size_mismatch(gobj, expected_qty)
                         px_bad = price_mismatch(gobj, gprice_expected)
@@ -1208,7 +1219,8 @@ class CCXTUsdcHedgeBot:
                             logger.warning(f"⚠️ {other_side} auto-sync failed: {e}")
                         # ⚡ END FIX
 
-                        await self.audit_and_sync_all_orders(mode="deploy")
+                        # ⚡ FIX: full_check только для переоткрытой стороны
+                        await self.audit_and_sync_all_orders(mode="deploy", full_check_sides=[winner_side])
 
                         new_entry_notional = entry * contracts
                         asyncio.create_task(self._delayed_pnl_report(
@@ -1261,7 +1273,8 @@ class CCXTUsdcHedgeBot:
                     f"⚠️ <b>[{SYMBOL_DISPLAY}] Не удалось переоткрыть {winner_side}</b>\n"
                     f"Синхронизация выполнена. Проверьте позицию вручную.")
 
-                await self.audit_and_sync_all_orders(mode="deploy")
+                # ⚡ FIX: full_check только для переоткрытой стороны
+                await self.audit_and_sync_all_orders(mode="deploy", full_check_sides=[winner_side])
 
     # ============================ MAIN LOOP ============================
 
@@ -1410,6 +1423,7 @@ async def root():
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 8080))
     uvicorn.run(app, host="0.0.0.0", port=port)
+
 
 
 
