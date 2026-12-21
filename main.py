@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 # ==============================================================================
-# 🎛️ ПАНЕЛЬ УПРАВЛЕНИЯ ПАРАМЕТРАМИ БОТА (HEDGE MODE / USDC)
+# 🎛️ ПАНЕЛЬ УПРАВЛЕНИЯ ПАРАМЕТРАМИ БОТА (HEDGE MODE / USDT — USDC)
 # ==============================================================================
 
 SYMBOL_RAW = os.getenv('SYMBOL', 'ZEC/USDC:USDC').strip()
@@ -162,8 +162,13 @@ class CCXTUsdcHedgeBot:
                 self.short_loser_step = int(data.get('short_loser_step', 0) or 0)
                 self.long_entry_order_id = int(data.get('long_entry_order_id', 0) or 0)
                 self.short_entry_order_id = int(data.get('short_entry_order_id', 0) or 0)
-                self.long_avg_order_ids = [int(x) for x in (data.get('long_avg_order_ids') or []) if x]
-                self.short_avg_order_ids = [int(x) for x in (data.get('short_avg_order_ids') or []) if x]
+                # 🆕 FIX: дедупликация orderId (защита от старых дублей после partial-fill бага)
+                self.long_avg_order_ids = list(dict.fromkeys(
+                    int(x) for x in (data.get('long_avg_order_ids') or []) if x
+                ))
+                self.short_avg_order_ids = list(dict.fromkeys(
+                    int(x) for x in (data.get('short_avg_order_ids') or []) if x
+                ))
                 logger.info(f"📂 state загружен: L step={self.long_loser_step}, S step={self.short_loser_step}, "
                             f"L_oids=[{len(self.long_avg_order_ids)}], S_oids=[{len(self.short_avg_order_ids)}]")
         except Exception as e:
@@ -203,6 +208,8 @@ class CCXTUsdcHedgeBot:
             'enableRateLimit': True,
             'rateLimit': 300,
             'timeout': 10000,
+            'adjustForTimeDifference': True,
+            'recvWindow': 10000,
             'options': {
                 'defaultType': 'future',
                 'adjustForTimeDifference': True
@@ -224,6 +231,16 @@ class CCXTUsdcHedgeBot:
             self.exchange = self.init_exchange()
         if self.http_session is None or self.http_session.closed:
             self.http_session = aiohttp.ClientSession()
+
+        try:
+            await self.exchange.load_time_difference()
+            local_ms = int(time.time() * 1000)
+            server_ms = await self.exchange.fetch_time()
+            diff_ms = local_ms - server_ms
+            logger.info(f"⏱️ Синхронизация времени: смещение {diff_ms} ms "
+                        f"({'OK' if abs(diff_ms) < 10000 else '⚠️ БОЛЬШОЕ'})")
+        except Exception as e:
+            logger.warning(f"⚠️ load_time_difference: {e}")
 
         if self.market_info is None:
             markets = await self.exchange.load_markets()
@@ -491,6 +508,8 @@ class CCXTUsdcHedgeBot:
                     all_oids.append(int(entry_order_id))
                 if avg_order_ids:
                     all_oids.extend([int(x) for x in avg_order_ids])
+                # 🆕 дедуп на всякий случай
+                all_oids = list(dict.fromkeys(all_oids))
                 logger.info(f"🔍 Entry fees by orderIds ({side}): {all_oids}")
 
                 for oid in all_oids:
@@ -694,9 +713,6 @@ class CCXTUsdcHedgeBot:
                                         mode="runtime", full_check_sides=None):
         full_check = (mode == "deploy")
 
-        # ⚡ FIX: ограничиваем full_check только указанными сторонами (если переданы).
-        # Это не даёт переоткрытию одной стороны принудительно переставлять
-        # существующие grid-ордера другой (пассивной) стороны.
         if full_check_sides is not None:
             full_check_long = full_check and ('LONG' in full_check_sides)
             full_check_short = full_check and ('SHORT' in full_check_sides)
@@ -1168,7 +1184,7 @@ class CCXTUsdcHedgeBot:
                         self.save_state()
                         success = True
 
-                        # ⚡ FIX: Sync opposite side state before deploy audit
+                        # Sync opposite side state before deploy audit
                         other_side = 'SHORT' if winner_side == 'LONG' else 'LONG'
                         try:
                             _p_now = await self.exchange.fetch_positions([SYMBOL])
@@ -1186,15 +1202,17 @@ class CCXTUsdcHedgeBot:
                                 if _inferred > _curr:
                                     logger.info(f"🔄 {other_side} state auto-synced (before deploy audit): step {_curr} → {_inferred} (ct: {_o_ct})")
 
-                                    # 💡 FIX: сохранить orderId исполнившегося grid в avg_order_ids
+                                    # 🆕 FIX: dedup при сохранении grid orderId
                                     _grid_oid_now = self._known_grid_ids[other_side]
                                     if _grid_oid_now:
                                         try:
-                                            if other_side == 'SHORT':
-                                                self.short_avg_order_ids.append(int(_grid_oid_now))
+                                            oid_int = int(_grid_oid_now)
+                                            target_list = self.short_avg_order_ids if other_side == 'SHORT' else self.long_avg_order_ids
+                                            if oid_int not in target_list:
+                                                target_list.append(oid_int)
+                                                logger.info(f"📝 {other_side} grid orderId {_grid_oid_now} → avg_order_ids (auto-sync)")
                                             else:
-                                                self.long_avg_order_ids.append(int(_grid_oid_now))
-                                            logger.info(f"📝 {other_side} grid orderId {_grid_oid_now} → avg_order_ids (auto-sync)")
+                                                logger.info(f"ℹ️ {other_side} grid orderId {_grid_oid_now} уже в avg_order_ids — пропуск")
                                         except (ValueError, TypeError):
                                             pass
 
@@ -1208,7 +1226,6 @@ class CCXTUsdcHedgeBot:
                                         self.long_contracts_prev = _o_ct
                                     self.save_state()
 
-                                    # 💡 FIX: TG-уведомление об auto-detected усреднении
                                     _icon = "🟢" if other_side == "LONG" else "🔻"
                                     await send_tg_message(self.http_session,
                                         f"🎯 {_icon} <b>[{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
@@ -1217,9 +1234,7 @@ class CCXTUsdcHedgeBot:
                                         f"Новая средняя: ${_o_avg:,.2f} | Объём: {_o_ct}")
                         except Exception as e:
                             logger.warning(f"⚠️ {other_side} auto-sync failed: {e}")
-                        # ⚡ END FIX
 
-                        # ⚡ FIX: full_check только для переоткрытой стороны
                         await self.audit_and_sync_all_orders(mode="deploy", full_check_sides=[winner_side])
 
                         new_entry_notional = entry * contracts
@@ -1241,6 +1256,17 @@ class CCXTUsdcHedgeBot:
                         break
                     await asyncio.sleep(0.5)
                 except Exception as e:
+                    err_str = str(e)
+                    if '-1021' in err_str or 'Timestamp' in err_str:
+                        logger.warning(f"⏳ [{winner_side}] Рассинхронизация времени при reopen "
+                                       f"(попытка #{attempt+1}), пересинхронизация...")
+                        try:
+                            await self.exchange.load_time_difference()
+                            logger.info(f"✅ Время пересинхронизировано, повтор открытия {winner_side}")
+                        except Exception as se:
+                            logger.error(f"⚠️ load_time_difference failed: {se}")
+                        await asyncio.sleep(0.5)
+                        continue
                     logger.warning(f"⚠️ reopen {winner_side} try#{attempt+1}: {e}")
                     await asyncio.sleep(1.0 + attempt * 0.3)
 
@@ -1273,7 +1299,6 @@ class CCXTUsdcHedgeBot:
                     f"⚠️ <b>[{SYMBOL_DISPLAY}] Не удалось переоткрыть {winner_side}</b>\n"
                     f"Синхронизация выполнена. Проверьте позицию вручную.")
 
-                # ⚡ FIX: full_check только для переоткрытой стороны
                 await self.audit_and_sync_all_orders(mode="deploy", full_check_sides=[winner_side])
 
     # ============================ MAIN LOOP ============================
@@ -1285,6 +1310,19 @@ class CCXTUsdcHedgeBot:
                 current_time = time.time()
                 open_orders = await self.exchange.fetch_open_orders(SYMBOL)
                 positions = await self.exchange.fetch_positions([SYMBOL])
+
+                # 🆕 FIX: множества открытых ордеров для детекта partial-fill
+                open_order_ids = {str(o['id']) for o in open_orders}
+                open_long_grid_ids = {
+                    str(o['id']) for o in open_orders
+                    if str(o.get('info', {}).get('positionSide', '')).upper() == 'LONG'
+                    and str(o['side']).upper() == 'BUY'
+                }
+                open_short_grid_ids = {
+                    str(o['id']) for o in open_orders
+                    if str(o.get('info', {}).get('positionSide', '')).upper() == 'SHORT'
+                    and str(o['side']).upper() == 'SELL'
+                }
 
                 long_pos = next((p for p in positions if p['side'] == 'long' and float(p['contracts']) > 0), None)
                 short_pos = next((p for p in positions if p['side'] == 'short' and float(p['contracts']) > 0), None)
@@ -1326,21 +1364,45 @@ class CCXTUsdcHedgeBot:
                         logger.info(f"ℹ️ SHORT частичный TP: {self.short_contracts_prev:.6f} → {short_contracts:.6f}")
                         self.short_contracts_prev = short_contracts
 
+                # 🆕 LONG averaging — с защитой от partial-fill
                 if long_contracts > self.long_contracts_prev + 1e-9 and self.long_contracts_prev > 0:
                     async with self.exec_lock:
                         grid_oid = self._known_grid_ids['LONG']
+
+                        # 🆕 FIX: если grid-ордер ещё висит в стакане — это partial-fill, не считаем усреднением
+                        is_partial = bool(grid_oid and str(grid_oid) in open_long_grid_ids) or bool(open_long_grid_ids)
+                        if is_partial:
+                            if long_pos:
+                                self.long_entry_price = float(long_pos['entryPrice'])
+                            self.long_contracts_prev = long_contracts
+                            self.save_state()
+                            logger.info(f"ℹ️ LONG partial-fill grid (позиция {long_contracts:.6f}, "
+                                        f"шаг остаётся {self.long_loser_step})")
+                            continue
+
                         if grid_oid:
                             try:
-                                self.long_avg_order_ids.append(int(grid_oid))
-                                logger.info(f"📝 LONG grid orderId {grid_oid} → avg_order_ids "
-                                            f"(всего: {len(self.long_avg_order_ids)})")
+                                oid_int = int(grid_oid)
+                                if oid_int not in self.long_avg_order_ids:
+                                    self.long_avg_order_ids.append(oid_int)
+                                    logger.info(f"📝 LONG grid orderId {grid_oid} → avg_order_ids "
+                                                f"(всего: {len(self.long_avg_order_ids)})")
+                                else:
+                                    logger.info(f"ℹ️ LONG grid orderId {grid_oid} уже в avg_order_ids — пропуск")
                             except (ValueError, TypeError):
                                 pass
 
-                        self.long_loser_step = min(GRID_LEVELS, self.long_loser_step + 1)
-                        self.long_contracts_prev = long_contracts
                         if long_pos:
-                            self.long_entry_price = float(long_pos['entryPrice'])
+                            _new_avg = float(long_pos['entryPrice'])
+                            _inferred = self._infer_step_from_position(long_contracts, _new_avg, 'LONG')
+                            _prev_step = self.long_loser_step
+                            self.long_loser_step = min(GRID_LEVELS, max(self.long_loser_step + 1, _inferred))
+                            if _inferred > _prev_step + 1:
+                                logger.warning(f"⚠️ LONG multi-fill: +{_inferred - _prev_step} шагов за 1 цикл (step {_prev_step} → {self.long_loser_step})")
+                            self.long_entry_price = _new_avg
+                        else:
+                            self.long_loser_step = min(GRID_LEVELS, self.long_loser_step + 1)
+                        self.long_contracts_prev = long_contracts
                         self.save_state()
                         msg = f"🎯 🟢 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ {self.long_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО!"
                         logger.info(msg)
@@ -1349,21 +1411,45 @@ class CCXTUsdcHedgeBot:
                         self._last_audit_time = time.time()
                         continue
 
+                # 🆕 SHORT averaging — с защитой от partial-fill
                 if short_contracts > self.short_contracts_prev + 1e-9 and self.short_contracts_prev > 0:
                     async with self.exec_lock:
                         grid_oid = self._known_grid_ids['SHORT']
+
+                        # 🆕 FIX: если grid-ордер ещё висит в стакане — это partial-fill, не считаем усреднением
+                        is_partial = bool(grid_oid and str(grid_oid) in open_short_grid_ids) or bool(open_short_grid_ids)
+                        if is_partial:
+                            if short_pos:
+                                self.short_entry_price = float(short_pos['entryPrice'])
+                            self.short_contracts_prev = short_contracts
+                            self.save_state()
+                            logger.info(f"ℹ️ SHORT partial-fill grid (позиция {short_contracts:.6f}, "
+                                        f"шаг остаётся {self.short_loser_step})")
+                            continue
+
                         if grid_oid:
                             try:
-                                self.short_avg_order_ids.append(int(grid_oid))
-                                logger.info(f"📝 SHORT grid orderId {grid_oid} → avg_order_ids "
-                                            f"(всего: {len(self.short_avg_order_ids)})")
+                                oid_int = int(grid_oid)
+                                if oid_int not in self.short_avg_order_ids:
+                                    self.short_avg_order_ids.append(oid_int)
+                                    logger.info(f"📝 SHORT grid orderId {grid_oid} → avg_order_ids "
+                                                f"(всего: {len(self.short_avg_order_ids)})")
+                                else:
+                                    logger.info(f"ℹ️ SHORT grid orderId {grid_oid} уже в avg_order_ids — пропуск")
                             except (ValueError, TypeError):
                                 pass
 
-                        self.short_loser_step = min(GRID_LEVELS, self.short_loser_step + 1)
-                        self.short_contracts_prev = short_contracts
                         if short_pos:
-                            self.short_entry_price = float(short_pos['entryPrice'])
+                            _new_avg = float(short_pos['entryPrice'])
+                            _inferred = self._infer_step_from_position(short_contracts, _new_avg, 'SHORT')
+                            _prev_step = self.short_loser_step
+                            self.short_loser_step = min(GRID_LEVELS, max(self.short_loser_step + 1, _inferred))
+                            if _inferred > _prev_step + 1:
+                                logger.warning(f"⚠️ SHORT multi-fill: +{_inferred - _prev_step} шагов за 1 цикл (step {_prev_step} → {self.short_loser_step})")
+                            self.short_entry_price = _new_avg
+                        else:
+                            self.short_loser_step = min(GRID_LEVELS, self.short_loser_step + 1)
+                        self.short_contracts_prev = short_contracts
                         self.save_state()
                         msg = f"🎯 🔻 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ {self.short_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО!"
                         logger.info(msg)
@@ -1380,6 +1466,16 @@ class CCXTUsdcHedgeBot:
                     self._last_audit_time = current_time
 
             except Exception as e:
+                err_str = str(e)
+                if '-1021' in err_str or 'Timestamp' in err_str:
+                    logger.warning(f"⏳ Рассинхронизация времени в main_loop: {err_str} → пересинхронизация...")
+                    try:
+                        await self.exchange.load_time_difference()
+                        logger.info("✅ Время пересинхронизировано, повтор итерации")
+                    except Exception as se:
+                        logger.error(f"⚠️ load_time_difference failed: {se}")
+                    await asyncio.sleep(0.5)
+                    continue
                 logger.error(f"⚠️ Ошибка в main_loop: {e}")
                 await asyncio.sleep(2)
 
