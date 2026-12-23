@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 # ==============================================================================
-# 🎛️ ПАНЕЛЬ УПРАВЛЕНИЯ ПАРАМЕТРАМИ БОТА (HEDGE MODE / USDT — USDC)
+# 🎛️ ПАНЕЛЬ УПРАВЛЕНИЯ ПАРАМЕТРАМИ БОТА (HEDGE MODE / USDC)
 # ==============================================================================
 
 SYMBOL_RAW = os.getenv('SYMBOL', 'ZEC/USDC:USDC').strip()
@@ -131,6 +131,21 @@ class CCXTUsdcHedgeBot:
         self.long_avg_order_ids = []
         self.short_avg_order_ids = []
 
+    # ============================ MESSAGE HELPERS ============================
+
+    def _format_avg_message(self, side: str, step: int, avg: float,
+                            contracts: float, source: str) -> str:
+        """
+        🆕 Унифицированный формат сообщения об усреднении.
+        Все места (main_loop / race-guard / auto-detected) используют этот helper.
+        """
+        icon = "🟢" if side == "LONG" else "🔻"
+        return (
+            f"🎯 {icon} <b>[{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ {step}/{GRID_LEVELS} ВЫПОЛНЕНО!</b>\n"
+            f"Направление: {side} ({source})\n"
+            f"Новая средняя: ${avg:,.2f} | Объём: {contracts}"
+        )
+
     # ============================ STATE ============================
 
     def save_state(self):
@@ -162,7 +177,6 @@ class CCXTUsdcHedgeBot:
                 self.short_loser_step = int(data.get('short_loser_step', 0) or 0)
                 self.long_entry_order_id = int(data.get('long_entry_order_id', 0) or 0)
                 self.short_entry_order_id = int(data.get('short_entry_order_id', 0) or 0)
-                # 🆕 FIX: дедупликация orderId (защита от старых дублей после partial-fill бага)
                 self.long_avg_order_ids = list(dict.fromkeys(
                     int(x) for x in (data.get('long_avg_order_ids') or []) if x
                 ))
@@ -508,7 +522,6 @@ class CCXTUsdcHedgeBot:
                     all_oids.append(int(entry_order_id))
                 if avg_order_ids:
                     all_oids.extend([int(x) for x in avg_order_ids])
-                # 🆕 дедуп на всякий случай
                 all_oids = list(dict.fromkeys(all_oids))
                 logger.info(f"🔍 Entry fees by orderIds ({side}): {all_oids}")
 
@@ -828,8 +841,9 @@ class CCXTUsdcHedgeBot:
                     except Exception as e:
                         logger.error(f"❌ create TP_LONG: {e}")
 
-                # 🆕 FIX: race-guard для LONG — если grid-ордеров в стакане нет,
-                # а позиция уже обгоняет step, синхронизируем step ДО создания grid.
+                # 🆕 race-guard LONG: если grid-ордеров в стакане нет,
+                # а позиция уже обгоняет step — синхронизируем step ДО создания grid.
+                # 🆕 УНИФИЦИРОВАНО: единый формат сообщения + обновляем contracts_prev/entry_price.
                 if not grids_long:
                     _inferred_race = self._infer_step_from_position(l_contracts, l_entry, 'LONG')
                     if _inferred_race > self.long_loser_step:
@@ -847,13 +861,20 @@ class CCXTUsdcHedgeBot:
                             except (ValueError, TypeError):
                                 pass
                         self.long_loser_step = _inferred_race
+                        # 🆕 ФИКС ДВОЙНЫХ СООБЩЕНИЙ: обновляем prev-состояние,
+                        # чтобы main_loop не видел "фантомный" рост позиции.
+                        self.long_contracts_prev = l_contracts
+                        self.long_entry_price = l_entry
                         self.save_state()
                         await send_tg_message(
                             self.http_session,
-                            f"🎯 🟢 <b>[{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
-                            f"{_inferred_race}/{GRID_LEVELS} ВЫПОЛНЕНО!</b>\n"
-                            f"Направление: LONG (race-guard)\n"
-                            f"Новая средняя: ${l_entry:,.2f} | Объём: {l_contracts}"
+                            self._format_avg_message(
+                                side='LONG',
+                                step=_inferred_race,
+                                avg=l_entry,
+                                contracts=l_contracts,
+                                source='race-guard',
+                            )
                         )
 
                 next_step = self.long_loser_step + 1
@@ -946,8 +967,7 @@ class CCXTUsdcHedgeBot:
                     except Exception as e:
                         logger.error(f"❌ create TP_SHORT: {e}")
 
-                # 🆕 FIX: race-guard для SHORT — если grid-ордеров в стакане нет,
-                # а позиция уже обгоняет step, синхронизируем step ДО создания grid.
+                # 🆕 race-guard SHORT: тот же паттерн, что и LONG.
                 if not grids_short:
                     _inferred_race = self._infer_step_from_position(s_contracts, s_entry, 'SHORT')
                     if _inferred_race > self.short_loser_step:
@@ -965,13 +985,19 @@ class CCXTUsdcHedgeBot:
                             except (ValueError, TypeError):
                                 pass
                         self.short_loser_step = _inferred_race
+                        # 🆕 ФИКС ДВОЙНЫХ СООБЩЕНИЙ
+                        self.short_contracts_prev = s_contracts
+                        self.short_entry_price = s_entry
                         self.save_state()
                         await send_tg_message(
                             self.http_session,
-                            f"🎯 🔻 <b>[{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
-                            f"{_inferred_race}/{GRID_LEVELS} ВЫПОЛНЕНО!</b>\n"
-                            f"Направление: SHORT (race-guard)\n"
-                            f"Новая средняя: ${s_entry:,.2f} | Объём: {s_contracts}"
+                            self._format_avg_message(
+                                side='SHORT',
+                                step=_inferred_race,
+                                avg=s_entry,
+                                contracts=s_contracts,
+                                source='race-guard',
+                            )
                         )
 
                 next_step = self.short_loser_step + 1
@@ -1241,8 +1267,6 @@ class CCXTUsdcHedgeBot:
                         success = True
 
                         # Sync opposite side state before deploy audit
-                        # 🆕 FIX: не двигаем step, если grid-ордер всё ещё висит в стакане
-                        # (это partial fill, а не полное усреднение).
                         other_side = 'SHORT' if winner_side == 'LONG' else 'LONG'
                         try:
                             _p_now = await self.exchange.fetch_positions([SYMBOL])
@@ -1257,7 +1281,6 @@ class CCXTUsdcHedgeBot:
                                 else:
                                     _curr = self.long_loser_step
 
-                                # 🆕 FIX: проверяем, висит ли grid-ордер этой стороны в стакане.
                                 try:
                                     _open_check = await self.exchange.fetch_open_orders(SYMBOL)
                                     _grid_side = 'SELL' if other_side == 'SHORT' else 'BUY'
@@ -1271,7 +1294,6 @@ class CCXTUsdcHedgeBot:
                                     _resting_grids = []
 
                                 if _resting_grids or _inferred <= _curr:
-                                    # Есть resting grid (partial fill) ИЛИ step не нужно двигать
                                     if _resting_grids and _inferred > _curr:
                                         logger.info(
                                             f"ℹ️ {other_side}: resting grid "
@@ -1279,7 +1301,6 @@ class CCXTUsdcHedgeBot:
                                             f"step остаётся {_curr} "
                                             f"(inferred было {_inferred}, ct={_o_ct})"
                                         )
-                                    # Синхронизируем только avg/contracts (для PnL-расчётов)
                                     if other_side == 'SHORT':
                                         self.short_entry_price = _o_avg
                                         self.short_contracts_prev = _o_ct
@@ -1289,7 +1310,6 @@ class CCXTUsdcHedgeBot:
                                     self.save_state()
 
                                 else:
-                                    # Нет resting grid И inferred > curr → полный филл
                                     logger.info(
                                         f"🔄 {other_side} state auto-synced "
                                         f"(before deploy audit): step {_curr} → {_inferred} "
@@ -1322,12 +1342,17 @@ class CCXTUsdcHedgeBot:
                                         self.long_contracts_prev = _o_ct
                                     self.save_state()
 
-                                    _icon = "🟢" if other_side == "LONG" else "🔻"
-                                    await send_tg_message(self.http_session,
-                                        f"🎯 {_icon} <b>[{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
-                                        f"{_inferred}/{GRID_LEVELS} ВЫПОЛНЕНО!</b>\n"
-                                        f"Направление: {other_side} (auto-detected)\n"
-                                        f"Новая средняя: ${_o_avg:,.2f} | Объём: {_o_ct}")
+                                    # 🆕 УНИФИЦИРОВАНО: единый формат сообщения.
+                                    await send_tg_message(
+                                        self.http_session,
+                                        self._format_avg_message(
+                                            side=other_side,
+                                            step=_inferred,
+                                            avg=_o_avg,
+                                            contracts=_o_ct,
+                                            source='auto-detected',
+                                        )
+                                    )
                         except Exception as e:
                             logger.warning(f"⚠️ {other_side} auto-sync failed: {e}")
 
@@ -1407,7 +1432,6 @@ class CCXTUsdcHedgeBot:
                 open_orders = await self.exchange.fetch_open_orders(SYMBOL)
                 positions = await self.exchange.fetch_positions([SYMBOL])
 
-                # 🆕 FIX: множества открытых ордеров для детекта partial-fill
                 open_order_ids = {str(o['id']) for o in open_orders}
                 open_long_grid_ids = {
                     str(o['id']) for o in open_orders
@@ -1460,12 +1484,11 @@ class CCXTUsdcHedgeBot:
                         logger.info(f"ℹ️ SHORT частичный TP: {self.short_contracts_prev:.6f} → {short_contracts:.6f}")
                         self.short_contracts_prev = short_contracts
 
-                # 🆕 LONG averaging — с защитой от partial-fill и double-increment
+                # LONG averaging — с защитой от partial-fill и double-increment
                 if long_contracts > self.long_contracts_prev + 1e-9 and self.long_contracts_prev > 0:
                     async with self.exec_lock:
                         grid_oid = self._known_grid_ids['LONG']
 
-                        # 🆕 FIX: если grid-ордер ещё висит в стакане — это partial-fill, не считаем усреднением
                         is_partial = bool(grid_oid and str(grid_oid) in open_long_grid_ids) or bool(open_long_grid_ids)
                         if is_partial:
                             if long_pos:
@@ -1488,8 +1511,6 @@ class CCXTUsdcHedgeBot:
                             except (ValueError, TypeError):
                                 pass
 
-                        # 🆕 FIX: step_advanced — инкрементим step ТОЛЬКО если inferred > prev.
-                        # Если auto-sync / race-guard уже синхронизировали step, не задваиваем.
                         step_advanced = False
                         if long_pos:
                             _new_avg = float(long_pos['entryPrice'])
@@ -1509,19 +1530,30 @@ class CCXTUsdcHedgeBot:
                         self.long_contracts_prev = long_contracts
                         self.save_state()
                         if step_advanced:
-                            msg = f"🎯 🟢 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ {self.long_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО!"
-                            logger.info(msg)
-                            await send_tg_message(self.http_session, msg)
+                            # 🆕 УНИФИЦИРОВАНО: единый формат сообщения.
+                            logger.info(
+                                f"🎯 🟢 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
+                                f"{self.long_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО! (main_loop)"
+                            )
+                            await send_tg_message(
+                                self.http_session,
+                                self._format_avg_message(
+                                    side='LONG',
+                                    step=self.long_loser_step,
+                                    avg=self.long_entry_price,
+                                    contracts=long_contracts,
+                                    source='main_loop',
+                                )
+                            )
                         await self.audit_and_sync_all_orders()
                         self._last_audit_time = time.time()
                         continue
 
-                # 🆕 SHORT averaging — с защитой от partial-fill и double-increment
+                # SHORT averaging — с защитой от partial-fill и double-increment
                 if short_contracts > self.short_contracts_prev + 1e-9 and self.short_contracts_prev > 0:
                     async with self.exec_lock:
                         grid_oid = self._known_grid_ids['SHORT']
 
-                        # 🆕 FIX: если grid-ордер ещё висит в стакане — это partial-fill, не считаем усреднением
                         is_partial = bool(grid_oid and str(grid_oid) in open_short_grid_ids) or bool(open_short_grid_ids)
                         if is_partial:
                             if short_pos:
@@ -1544,7 +1576,6 @@ class CCXTUsdcHedgeBot:
                             except (ValueError, TypeError):
                                 pass
 
-                        # 🆕 FIX: step_advanced — инкрементим step ТОЛЬКО если inferred > prev.
                         step_advanced = False
                         if short_pos:
                             _new_avg = float(short_pos['entryPrice'])
@@ -1564,9 +1595,21 @@ class CCXTUsdcHedgeBot:
                         self.short_contracts_prev = short_contracts
                         self.save_state()
                         if step_advanced:
-                            msg = f"🎯 🔻 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ {self.short_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО!"
-                            logger.info(msg)
-                            await send_tg_message(self.http_session, msg)
+                            # 🆕 УНИФИЦИРОВАНО: единый формат сообщения.
+                            logger.info(
+                                f"🎯 🔻 [{SYMBOL_DISPLAY}] УСРЕДНЕНИЕ УРОВНЯ "
+                                f"{self.short_loser_step}/{GRID_LEVELS} ВЫПОЛНЕНО! (main_loop)"
+                            )
+                            await send_tg_message(
+                                self.http_session,
+                                self._format_avg_message(
+                                    side='SHORT',
+                                    step=self.short_loser_step,
+                                    avg=self.short_entry_price,
+                                    contracts=short_contracts,
+                                    source='main_loop',
+                                )
+                            )
                         await self.audit_and_sync_all_orders()
                         self._last_audit_time = time.time()
                         continue
